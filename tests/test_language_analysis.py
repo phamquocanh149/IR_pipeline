@@ -247,6 +247,68 @@ def test_cli_end_to_end(tmp_path, monkeypatch, use_reranker, directions, id_form
     assert len(corpus_encodes) == len(document_languages)  # Only requested indexes, encoded once.
 
 
+@pytest.mark.parametrize("pool", ["shared", "full"])
+@pytest.mark.parametrize("views", ["all", "vi-only"])
+def test_reranker_shared_pool(tmp_path, monkeypatch, pool, views):
+    """Every view reranks the union of all views' dense top-N; full scores the corpus."""
+    from ir_system.cli import analysis as cli
+    from ir_system.models.single_vector import SingleVectorEmbeddingModel
+    monkeypatch.chdir(tmp_path)
+    calls = []
+
+    class Encoder(SingleVectorEmbeddingModel):
+        name = "fixture-encoder"
+
+        def encode(self, texts, **kwargs):
+            def vector(text):
+                for key, value in [("positive", [1., 0.]), ("alpha", [0., 1.]), ("beta", [1., 1.])]:
+                    if key in text:
+                        return value
+                return [0., 1.] if text.endswith(" vi") else [1., 0.]
+            return np.array([vector(text) for text in texts])
+
+    class Reranker:
+        name = "fixture-reranker"
+
+        def score(self, query_texts, document_texts, **kwargs):
+            calls.append(len(document_texts))
+            return [{"positive": .8, "alpha": .2, "beta": .9}[text.split()[0]] for text in document_texts]
+
+    monkeypatch.setattr(cli, "create_model", lambda model_id, **kw:
+                        Reranker() if model_id == "fixture-reranker" else Encoder())
+    directory = tmp_path / "data"
+    directory.mkdir()
+    for lang in (["vi", "en", "csw"] if views == "all" else ["vi"]):
+        (directory / f"queries.{lang}.jsonl").write_text(json.dumps({"qid": "q", "text": f"query {lang}"}))
+    (directory / "documents.en.jsonl").write_text("\n".join(json.dumps(row) for row in [
+        {"doc_id": "d+", "text": "positive en"}, {"doc_id": "dA", "text": "alpha en"},
+        {"doc_id": "dB", "text": "beta en"}]))
+    (directory / "qrels.tsv").write_text("q\td+\t1\n")
+    output = tmp_path / "out"
+    assert cli.main(["--dataset", str(directory), "--direction", "vi-en", "--reranker", "fixture-reranker",
+                     "--rerank-pool", pool, "--rerank-candidate-k", "1", "--top-k", "2",
+                     "--metrics", "recall@2", "--output", str(output)]) == 0
+    report = json.loads((output / "analysis.json").read_text(encoding="utf-8"))
+    index = report["indexes"]["en"]
+    [row] = index["margins"]
+    assert report["config"]["rerank_pool"] == pool
+    if pool == "full":
+        assert row["hardest_negative"] == "dB" and row["margin"] == pytest.approx(-.1)
+        assert index["retrieval_metrics"]["vi-en"]["recall@2"] == 1.
+        return
+    # Dense top-1: vi -> dA, en/csw -> d+. dB never enters the shared pool.
+    assert row["hardest_negative"] == "dA" and row["margin"] == pytest.approx(.6)
+    if views == "all":
+        assert index["rerank_pool_size"]["max"] == 2
+        assert calls == [2]  # One scorer call: the selected vi view against the pool.
+        assert index["retrieval_metrics"]["vi-en"]["recall@2"] == 1.
+    else:
+        # The positive lies outside the pool: scored for margins, hidden from metrics.
+        assert index["rerank_pool_size"]["max"] == 1
+        assert calls == [2]
+        assert index["retrieval_metrics"]["vi-en"]["recall@2"] == 0.
+
+
 @pytest.mark.parametrize("missing", ["query", "document"])
 def test_analysis_checks_missing_requested_languages(tmp_path, monkeypatch, caplog, missing):
     from ir_system.cli import analysis as cli

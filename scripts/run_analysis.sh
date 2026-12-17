@@ -21,7 +21,8 @@ DATASET="${ANALYSIS_DATASET:-$REPO_ROOT/data/fiqa}"
 QUERIES=(vi en csw)
 DOCUMENTS=(vi en)              # Separate Vietnamese and English indexes.
 MODEL="${ANALYSIS_MODEL:-intfloat/multilingual-e5-small}"
-RERANKER=""                    # Optional full-corpus cross-encoder; much more work.
+RERANKER=""                    # Optional cross-encoder; reranks a shared VI/EN/CSW pool
+                               # (--rerank-pool shared, default) or the full corpus (full).
 TOP_K=10
 METRICS=(ndcg@10 mrr@10 recall@10)
 BATCH_SIZE=32

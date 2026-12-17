@@ -477,8 +477,23 @@ unjudged negatives are counted separately. Missing values are null and excluded.
 Old reports without shared `negative_pool_ids` need a fresh analysis run.
 Optional `--reranker MODEL` changes alignment/margin scoring while gaps/PCA still
 use the single-vector encoder (the CLI selects Qwen3-Embedding-0.6B in this mode).
-Cross-encoder analysis retains full-corpus scoring, which can be much slower;
-logs show the number of query-document pairs before scoring begins.
+
+`--rerank-pool` chooses which documents the reranker scores:
+
+- `shared` (default): for each information need (qid) and document index, the
+  dense top-`--rerank-candidate-k` (default 100) of **every available query view**
+  (VI, EN, CSW) are merged into one pool (at most 300 documents). VI, EN and CSW
+  then rerank that same pool, so differences between views come only from the
+  reranker. The pool does not depend on which directions you request. Positives
+  outside the pool are scored for A/M/alignment but never enter retrieval metrics.
+  Pool sizes are saved per index as `rerank_pool_size`.
+- `full`: every query scores the whole corpus (previous behavior; much slower).
+  Logs show the number of query-document pairs before scoring begins.
+
+```bash
+bash scripts/run_analysis.sh --dataset data/exports/fiqa --queries vi en csw --documents vi en \
+    --reranker BAAI/bge-reranker-v2-m3 --rerank-pool shared --rerank-candidate-k 100
+```
 
 ### Retrieval pipeline outputs
 
