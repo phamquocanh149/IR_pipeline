@@ -136,6 +136,27 @@ python -m ir_system.cli.main \
     --metrics ndcg@10 mrr@10
 ```
 
+#### Shared candidate pool across query views
+
+`--rerank-pool shared` (cross-encoder and listwise-reranker) makes VI, EN and CSW
+rerank the same candidates. For each qid and document language, the stage-1
+top-`--candidate-top-k` of **every available query view** are merged into one pool
+(at most 300 documents with 3 views and k=100), ordered by best stage-1 rank, then
+doc_id. Each view reranks that pool, so differences between views come only from
+the reranker. The pool uses all query files in the dataset even if `--queries`
+selects fewer. Default `per-query` keeps the previous behavior. Pool sizes are
+saved in `config.json` under `rerank_pool_size`. Expect roughly 2–3x reranking cost;
+for listwise models the whole pool goes into one call, so watch memory.
+
+```bash
+python -m ir_system.cli.main \
+    --dataset data/exports/fiqa --queries all --documents vi en \
+    --model Qwen/Qwen3-Reranker-0.6B --model-type cross-encoder --retriever cross-encoder \
+    --candidate-retriever dense --candidate-model Qwen/Qwen3-Embedding-0.6B \
+    --candidate-top-k 100 --rerank-pool shared \
+    --top-k 10 --metrics ndcg@10 mrr@10 recall@10 --name qwen3_reranker_shared
+```
+
 ### Jina reranker v3 (native listwise, two stages)
 
 Use a **separate Python environment** so the working ColBERT/cross-encoder

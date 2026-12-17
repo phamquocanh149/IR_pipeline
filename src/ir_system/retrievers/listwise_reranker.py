@@ -22,6 +22,14 @@ class ListwiseRerankerRetriever(Retriever):
         self._candidate_top_k = candidate_top_k
         self._documents: dict[str, str] = {}
         self._built = False
+        self._candidate_pools: dict[str, list[str]] | None = None
+
+    def set_candidate_pools(self, pools: dict[str, list[str]] | None) -> None:
+        """Rerank fixed per-qid pools (in the given order) instead of per-query stage 1."""
+        if pools is not None and any(d not in self._documents
+                                     for ids in pools.values() for d in ids):
+            raise ValueError("Candidate pools reference documents outside the built corpus.")
+        self._candidate_pools = pools
 
     def build(self, documents: Sequence[Document]) -> None:
         if not documents:
@@ -35,8 +43,13 @@ class ListwiseRerankerRetriever(Retriever):
             raise RuntimeError("build() must be called before retrieve().")
         if top_k <= 0:
             raise ValueError("top_k must be positive.")
-        candidates = self._candidate_retriever.retrieve(query, self._candidate_top_k)
-        doc_ids = [hit.doc_id for hit in candidates]
+        if self._candidate_pools is not None:
+            if query.qid not in self._candidate_pools:
+                raise RuntimeError(f"No shared candidate pool for qid {query.qid!r}.")
+            doc_ids = list(self._candidate_pools[query.qid])
+        else:
+            candidates = self._candidate_retriever.retrieve(query, self._candidate_top_k)
+            doc_ids = [hit.doc_id for hit in candidates]
         if not doc_ids:
             return []
         if len(set(doc_ids)) != len(doc_ids) or any(d not in self._documents for d in doc_ids):

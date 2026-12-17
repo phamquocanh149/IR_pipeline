@@ -70,6 +70,18 @@ class CrossEncoderRetriever(Retriever):
         # State populated by build()
         self._documents: dict[str, str] = {}  # doc_id → text
         self._built = False
+        self._candidate_pools: dict[str, list[str]] | None = None
+
+    def set_candidate_pools(self, pools: dict[str, list[str]] | None) -> None:
+        """Rerank these fixed per-qid pools instead of running stage 1 per query.
+
+        Used for shared pools across query views (see candidate_pool.py).
+        Pass None to restore per-query stage-1 retrieval.
+        """
+        if pools is not None and any(d not in self._documents
+                                     for ids in pools.values() for d in ids):
+            raise ValueError("Candidate pools reference documents outside the built corpus.")
+        self._candidate_pools = pools
 
     def build(self, documents: Sequence[Document]) -> None:
         """
@@ -127,11 +139,16 @@ class CrossEncoderRetriever(Retriever):
                 f"CrossEncoderRetriever.retrieve: top_k must be > 0, got {top_k}"
             )
 
-        # --- Stage 1: Candidate retrieval ---
-        candidates = self._candidate_retriever.retrieve(
-            query, self._candidate_top_k
-        )
-        doc_ids = [h.doc_id for h in candidates]
+        # --- Stage 1: Candidate retrieval (or a fixed shared pool) ---
+        if self._candidate_pools is not None:
+            if query.qid not in self._candidate_pools:
+                raise RuntimeError(f"No shared candidate pool for qid {query.qid!r}.")
+            doc_ids = list(self._candidate_pools[query.qid])
+        else:
+            candidates = self._candidate_retriever.retrieve(
+                query, self._candidate_top_k
+            )
+            doc_ids = [h.doc_id for h in candidates]
 
         if not doc_ids:
             return []

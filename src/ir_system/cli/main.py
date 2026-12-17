@@ -506,6 +506,17 @@ def _make_parser() -> argparse.ArgumentParser:
         help="First-stage retriever for cross-encoder/listwise reranking (default: bm25).",
     )
     parser.add_argument(
+        "--rerank-pool",
+        choices=["per-query", "shared"],
+        default="per-query",
+        help=(
+            "Reranker candidates. per-query (default): each query reranks its own "
+            "stage-1 top --candidate-top-k. shared: per qid and document language, merge "
+            "the stage-1 top --candidate-top-k of every available query view (vi/en/csw, "
+            "even those not selected by --queries) into one pool that every view reranks."
+        ),
+    )
+    parser.add_argument(
         "--candidate-model",
         default=None,
         help="Model for first-stage candidate retriever when --candidate-retriever=dense.",
@@ -652,6 +663,13 @@ def main(argv: Optional[List[str]] = None) -> int:
     if is_cross_encoder and args.candidate_retriever == "dense" and not args.candidate_model:
         logger.error("--candidate-model is required when --candidate-retriever=dense.")
         return 1
+    shared_pool = args.rerank_pool == "shared"
+    if shared_pool and not is_cross_encoder:
+        logger.error("--rerank-pool shared requires --retriever cross-encoder or listwise-reranker.")
+        return 1
+    if shared_pool and args.candidate_top_k <= 0:
+        logger.error("--candidate-top-k must be positive for --rerank-pool shared.")
+        return 1
 
     # --- Resolve lang specs ---
     from ir_system.io.dataset_loader import DatasetLoader, QUERY_LANGS, DOC_LANGS, _resolve_lang_spec
@@ -692,10 +710,15 @@ def main(argv: Optional[List[str]] = None) -> int:
             queries, documents, qrels = loader.load(args.dataset)
             queries_by_lang: Dict = {"all": list(queries)}
             docs_by_lang: Dict = {"all": list(documents)}
+            pool_views: Dict = queries_by_lang
         else:
             # Multilingual: load requested lang variants
             queries_by_lang = loader.load_queries(args.dataset, lang=queries_lang_spec)
             docs_by_lang = loader.load_documents(args.dataset, lang=docs_lang_spec)
+            # A shared pool is built from EVERY available query view, so it does
+            # not depend on which views --queries selects for evaluation.
+            pool_views = (loader.load_queries(args.dataset, lang="all")
+                          if shared_pool and queries_lang_spec != "all" else queries_by_lang)
 
             # Collect all doc ids across all doc langs for qrels validation
             all_doc_ids: set = set()
@@ -778,6 +801,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     # and evaluate every query language against it.
     results_by_pair: Dict[Tuple[str, str], Dict[str, float]] = {}
     runs_by_pair: Dict[Tuple[str, str], object] = {}
+    pool_stats: Dict[str, Dict] = {}
 
     for d_lang in d_tags:
         cur_documents = docs_by_lang[d_lang]
@@ -817,6 +841,26 @@ def main(argv: Optional[List[str]] = None) -> int:
         except (ValueError, RuntimeError, ImportError, OSError) as exc:
             logger.error("Index building/loading failed: %s", exc)
             return 1
+
+        if shared_pool:
+            from ir_system.retrievers.candidate_pool import build_shared_pools
+            try:
+                pools = build_shared_pools(
+                    retriever._candidate_retriever, pool_views, args.candidate_top_k)
+                retriever.set_candidate_pools(pools)
+            except (ValueError, RuntimeError) as exc:
+                logger.error("Shared candidate pool failed: %s", exc)
+                return 1
+            sizes = [len(ids) for ids in pools.values()]
+            pool_stats[d_lang] = {
+                "views": list(pool_views), "queries": len(sizes),
+                "mean": float(np.mean(sizes)) if sizes else 0.0,
+                "max": max(sizes, default=0), "min": min(sizes, default=0),
+            }
+            logger.info(
+                "[POOL] docs=%s: shared pools from %s views, %d qids, size mean %.1f / max %d",
+                d_lang, list(pool_views), len(sizes),
+                pool_stats[d_lang]["mean"], pool_stats[d_lang]["max"])
 
         pipeline = SearchPipeline(retriever=retriever, evaluator=evaluator)
 
@@ -895,6 +939,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         "candidate_retriever": args.candidate_retriever,
         "candidate_model": args.candidate_model,
         "candidate_batch_size": candidate_batch_size,
+        "rerank_pool": args.rerank_pool if is_cross_encoder else None,
+        "rerank_pool_size": pool_stats or None,
         "seed": args.seed,
         "dataset": str(args.dataset),
         "timestamp": timestamp,
